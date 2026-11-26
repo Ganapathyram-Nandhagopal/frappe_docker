@@ -1,0 +1,15 @@
+# Rendered by install.sh -> /opt/erpnext/traefik/dynamic.yml
+http:
+  routers:
+    erpnext:
+      rule: "Host(`__SITE_NAME__`)"
+      entryPoints: [websecure]
+      service: erpnext-frontend
+      tls:
+        certResolver: letsencrypt
+  services:
+    erpnext-frontend:
+      loadBalancer:
+        passHostHeader: true
+        servers:
+          - url: "http://frontend:8080"

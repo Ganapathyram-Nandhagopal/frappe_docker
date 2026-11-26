@@ -1,23 +1,31 @@
 #cloud-config
-# Paste into OCI Console -> Create instance -> Show advanced options ->
-# Management -> "Paste cloud-init script". Fill in the four values first.
+# OCI Console -> Create instance -> Advanced options -> Management ->
+# "Paste cloud-init script". Replace the four values below first.
 #
-# Note: user-data is readable from inside the VM via the instance metadata
-# service. The DuckDNS token is low-value (it can only repoint your DuckDNS
-# name); DB and Administrator passwords are generated ON the VM, never here.
+# Secrets: only the DuckDNS token is in here. The installer moves it to
+# /opt/erpnext/secrets/duckdns.env (0600) and deletes the plaintext file, and
+# containers are blocked from the metadata endpoint that serves this user-data.
+# DB and Administrator passwords are generated on the VM and never appear here
+# or in any log.
 
 write_files:
   - path: /root/erpnext-install.env
     permissions: "0600"
+    owner: root:root
     content: |
       SITE_NAME=erpnext-demo.duckdns.org
       LETSENCRYPT_EMAIL=you@example.com
       DUCKDNS_SUBDOMAIN=erpnext-demo
       DUCKDNS_TOKEN=REPLACE_WITH_YOUR_DUCKDNS_TOKEN
 
-package_update: true
+package_update: false
 packages: [git]
 
 runcmd:
-  - [bash, -c, "git clone --depth 1 --branch oracle-always-free https://github.com/Ganapathyram-Nandhagopal/frappe_docker /opt/erpnext-src"]
-  - [bash, -c, "set -a; . /root/erpnext-install.env; set +a; bash /opt/erpnext-src/oracle/install.sh > /var/log/erpnext-install.log 2>&1"]
+  # Pinned to an immutable release tag, not a moving branch.
+  - [bash, -c, "test -d /opt/erpnext-src || git clone --depth 1 --branch oracle-v1.0 https://github.com/Ganapathyram-Nandhagopal/frappe_docker /opt/erpnext-src"]
+  - [install, -m, "644", /opt/erpnext-src/oracle/systemd/erpnext-install.service, /etc/systemd/system/erpnext-install.service]
+  - [systemctl, daemon-reload]
+  - [systemctl, enable, erpnext-install.service]
+  # --no-block: the unit orders After=cloud-final, so a blocking start would deadlock.
+  - [systemctl, start, --no-block, erpnext-install.service]

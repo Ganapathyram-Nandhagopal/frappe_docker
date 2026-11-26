@@ -1,0 +1,15 @@
+[Unit]
+Description=ERPNext v15 installer (repeats on boot until complete)
+Wants=network-online.target
+After=network-online.target cloud-final.service
+ConditionPathExists=!/opt/erpnext/.installed
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /opt/erpnext-src/oracle/install.sh
+StandardOutput=append:/var/log/erpnext-install.log
+StandardError=append:/var/log/erpnext-install.log
+TimeoutStartSec=90min
+
+[Install]
+WantedBy=multi-user.target

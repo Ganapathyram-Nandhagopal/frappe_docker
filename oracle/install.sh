@@ -1,130 +1,197 @@
 #!/bin/bash
-# ERPNext v15 installer for an Oracle Cloud Always Free Ampere A1 VM
-# (Ubuntu 24.04 aarch64). Idempotent: safe to re-run.
+# ERPNext v15 installer for Oracle Cloud Always Free Ampere A1 (Ubuntu 24.04 aarch64).
 #
-# Usage (as root):  SITE_NAME=erpnext-demo.duckdns.org LETSENCRYPT_EMAIL=you@x.com \
-#                   DUCKDNS_SUBDOMAIN=erpnext-demo DUCKDNS_TOKEN=... ./install.sh
-# cloud-init.yaml calls this automatically on first boot.
+# Runs as the systemd unit erpnext-install.service, which repeats on every boot
+# until /opt/erpnext/.installed exists. Every step is idempotent, so a reboot or
+# failure midway is recovered by simply running it again:
+#     sudo systemctl start erpnext-install   (or: sudo bash install.sh)
+#
+# Inputs (from /root/erpnext-install.env, written by cloud-init):
+#   SITE_NAME, LETSENCRYPT_EMAIL, DUCKDNS_SUBDOMAIN, DUCKDNS_TOKEN
+# Secrets are generated here and are never printed.
 set -euo pipefail
+umask 022
 
 APP_DIR=/opt/erpnext
 SECRETS="$APP_DIR/secrets"
-STATUS="$APP_DIR/status.txt"
-REPO_DIR="$(cd "$(dirname "$0")" && pwd)"
-log() { echo "[install $(date -u +%H:%M:%S)] $*" | tee -a "$APP_DIR/install.log"; }
+SRC="$(cd "$(dirname "$0")" && pwd)"
+INPUT_ENV=/root/erpnext-install.env
+mkdir -p "$APP_DIR"
+log() { echo "[install $(date -u +%FT%TZ)] $*"; }
+die() { log "ERROR: $*"; exit 1; }
 
-mkdir -p "$APP_DIR" "$SECRETS" && chmod 700 "$SECRETS"
+[ "$(id -u)" = 0 ] || die "run as root"
+[ "$(uname -m)" = aarch64 ] || die "expected aarch64 (Ampere A1), got $(uname -m)"
 
-# ---------------------------------------------------------------- 0. sanity
-[ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
-ARCH="$(uname -m)"
-[ "$ARCH" = "aarch64" ] || { log "ERROR: expected aarch64 (Ampere A1), got $ARCH"; exit 1; }
-: "${SITE_NAME:?SITE_NAME required, e.g. erpnext-demo.duckdns.org}"
-: "${LETSENCRYPT_EMAIL:?LETSENCRYPT_EMAIL required}"
+# Inputs: first run reads cloud-init's file; later runs reuse the saved copy.
+if [ -f "$INPUT_ENV" ]; then set -a; . "$INPUT_ENV"; set +a; fi
+if [ -f "$APP_DIR/install-inputs.env" ]; then set -a; . "$APP_DIR/install-inputs.env"; set +a; fi
+: "${SITE_NAME:?SITE_NAME missing}"; : "${LETSENCRYPT_EMAIL:?LETSENCRYPT_EMAIL missing}"
+case "$SITE_NAME" in *[!a-z0-9.-]*|"") die "SITE_NAME must be a lowercase hostname";; esac
+grep -q REPLACE <<<"${DUCKDNS_TOKEN:-}" && die "DUCKDNS_TOKEN still has the placeholder value"
+printf 'SITE_NAME=%s\nLETSENCRYPT_EMAIL=%s\n' "$SITE_NAME" "$LETSENCRYPT_EMAIL" > "$APP_DIR/install-inputs.env"
 
-# ---------------------------------------------------------------- 1. OS packages
-log "Installing Docker (Ubuntu packages, arm64)"
+# ------------------------------------------------------------ 1. host firewall
+# Done BEFORE Docker is installed, so the saved ruleset never contains Docker's
+# own chains (saving those corrupts the next boot). Oracle's Ubuntu image
+# REJECTs everything but SSH in INPUT; insert 80/443 just before that REJECT.
+log "1/9 host firewall"
 export DEBIAN_FRONTEND=noninteractive
+echo "iptables-persistent iptables-persistent/autosave_v4 boolean false" | debconf-set-selections
+echo "iptables-persistent iptables-persistent/autosave_v6 boolean false" | debconf-set-selections
 apt-get update -q
-apt-get install -y -q docker.io docker-compose-v2 curl jq iptables-persistent unattended-upgrades
-systemctl enable --now docker
+apt-get install -y -q iptables-persistent curl jq gzip tar
+if ! systemctl is-active --quiet docker 2>/dev/null; then
+  for p in 443 80; do
+    if ! iptables -C INPUT -p tcp -m state --state NEW --dport "$p" -j ACCEPT 2>/dev/null; then
+      rej="$(iptables -L INPUT --line-numbers -n | awk '$2=="REJECT"{print $1; exit}')"
+      if [ -n "$rej" ]; then iptables -I INPUT "$rej" -p tcp -m state --state NEW --dport "$p" -j ACCEPT
+      else iptables -A INPUT -p tcp -m state --state NEW --dport "$p" -j ACCEPT; fi
+    fi
+  done
+  netfilter-persistent save >/dev/null
+fi
 
-# 2 GB swap as a safety net for bench build/migrate spikes
+# ------------------------------------------------------------ 2. SSH hardening
+log "2/9 ssh: key-only, no root login"
+# sshd uses the FIRST value it reads; 01- sorts before the image's 60-cloudimg file.
+cat > /etc/ssh/sshd_config.d/01-erpnext.conf <<'EOF'
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+EOF
+sshd -t || die "sshd config test failed"
+# Ubuntu 24.04 may socket-activate ssh; reload only if the service is running.
+systemctl try-reload-or-restart ssh.service || true
+
+# ------------------------------------------------------------ 3. Docker
+log "3/9 docker (Ubuntu arm64 packages) + log rotation"
+mkdir -p /etc/docker
+cat > /etc/docker/daemon.json <<'EOF'
+{ "log-driver": "json-file", "log-opts": { "max-size": "20m", "max-file": "5" } }
+EOF
+apt-get install -y -q docker.io docker-compose-v2
+systemctl enable --now docker
+docker compose version >/dev/null || die "docker compose plugin missing"
+# Block containers from the instance metadata HTTP endpoint (holds user-data).
+# DNS on 169.254.169.254:53 stays allowed.
+install -m 644 "$SRC/systemd/erpnext-docker-guard.service" /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now erpnext-docker-guard.service
+
 if ! swapon --show | grep -q /swapfile; then
-  fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+  fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap -q /swapfile && swapon /swapfile
   grep -q '^/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
 fi
 
-# ---------------------------------------------------------------- 2. host firewall
-# Oracle's Ubuntu images ship iptables rules that REJECT everything except SSH.
-# OCI Security List must ALSO allow 80/443 (see README).
-for p in 80 443; do
-  iptables -C INPUT -p tcp --dport $p -m state --state NEW -j ACCEPT 2>/dev/null \
-    || iptables -I INPUT 5 -p tcp --dport $p -m state --state NEW -j ACCEPT
-done
-netfilter-persistent save >/dev/null
-log "Host firewall: 22, 80, 443 open; everything else rejected"
-
-# ---------------------------------------------------------------- 3. secrets
-gen() { openssl rand -base64 36 | tr -d '/+=' | cut -c1-32; }
+# ------------------------------------------------------------ 4. secrets + config
+log "4/9 secrets and config"
+install -d -m 700 "$SECRETS"
+gen() { openssl rand -base64 48 | tr -dc 'A-Za-z0-9' | cut -c1-32; }
 [ -s "$SECRETS/db_root_password" ] || gen > "$SECRETS/db_root_password"
 [ -s "$SECRETS/admin_password" ]   || gen > "$SECRETS/admin_password"
-chmod 600 "$SECRETS"/*
+# db_root_password is bind-mounted into MariaDB, whose entrypoint re-execs as
+# uid 999, so the file itself is 0644; the 0700 directory blocks host users.
+chmod 644 "$SECRETS/db_root_password"; chmod 600 "$SECRETS/admin_password"
 
 cat > "$APP_DIR/.env" <<EOF
 SITE_NAME=$SITE_NAME
 LETSENCRYPT_EMAIL=$LETSENCRYPT_EMAIL
-DB_PASSWORD=$(cat "$SECRETS/db_root_password")
 DB_BUFFER_POOL=${DB_BUFFER_POOL:-1G}
 GUNICORN_WORKERS=${GUNICORN_WORKERS:-3}
 DOCKER_SUBNET=172.28.0.0/16
 EOF
 chmod 600 "$APP_DIR/.env"
-install -m 644 "$REPO_DIR/compose.yaml" "$APP_DIR/compose.yaml"
+install -m 644 "$SRC/compose.yaml" "$APP_DIR/compose.yaml"
+install -d -m 755 "$APP_DIR/traefik"
+sed "s/__SITE_NAME__/$SITE_NAME/" "$SRC/traefik/dynamic.yml.template" > "$APP_DIR/traefik/dynamic.yml"
 DC="docker compose --project-name erpnext --project-directory $APP_DIR -f $APP_DIR/compose.yaml --env-file $APP_DIR/.env"
+$DC config -q || die "compose config invalid"
 
-# ---------------------------------------------------------------- 4. DuckDNS
+# ------------------------------------------------------------ 5. DuckDNS
+log "5/9 DNS"
 if [ -n "${DUCKDNS_SUBDOMAIN:-}" ] && [ -n "${DUCKDNS_TOKEN:-}" ]; then
-  umask 077
-  printf 'DUCKDNS_SUBDOMAIN=%s\nDUCKDNS_TOKEN=%s\n' "$DUCKDNS_SUBDOMAIN" "$DUCKDNS_TOKEN" > "$SECRETS/duckdns.env"
-  umask 022
-  install -m 755 "$REPO_DIR/duckdns-update.sh" /usr/local/bin/duckdns-update.sh
-  install -m 644 "$REPO_DIR/systemd/duckdns.service" "$REPO_DIR/systemd/duckdns.timer" /etc/systemd/system/
-  systemctl daemon-reload && systemctl enable --now duckdns.timer
-  /usr/local/bin/duckdns-update.sh
-  log "Waiting for $SITE_NAME to resolve to this VM"
-  MYIP="$(curl -fsS https://api.ipify.org || true)"
-  for i in $(seq 1 30); do
-    [ "$(getent ahostsv4 "$SITE_NAME" | awk 'NR==1{print $1}')" = "$MYIP" ] && break; sleep 10
-  done
+  ( umask 077; printf 'DUCKDNS_SUBDOMAIN=%s\nDUCKDNS_TOKEN=%s\n' "$DUCKDNS_SUBDOMAIN" "$DUCKDNS_TOKEN" > "$SECRETS/duckdns.env" )
 fi
+if [ -f "$SECRETS/duckdns.env" ]; then
+  install -m 755 "$SRC/duckdns-update.sh" /usr/local/bin/duckdns-update.sh
+  install -m 644 "$SRC/systemd/duckdns.service" "$SRC/systemd/duckdns.timer" /etc/systemd/system/
+  systemctl daemon-reload && systemctl enable --now duckdns.timer
+  /usr/local/bin/duckdns-update.sh || log "WARN: DuckDNS update failed (check token)"
+fi
+MYIP="$(curl -fsS --max-time 10 https://api.ipify.org || true)"
+for i in $(seq 1 30); do
+  [ -n "$MYIP" ] && [ "$(getent ahostsv4 "$SITE_NAME" | awk 'NR==1{print $1}')" = "$MYIP" ] && { log "  $SITE_NAME -> $MYIP"; break; }
+  [ "$i" = 30 ] && log "WARN: $SITE_NAME does not resolve to $MYIP yet; certificate issuance will retry"
+  sleep 10
+done
 
-# ---------------------------------------------------------------- 5. images
-log "Pulling pinned arm64 images and verifying architecture"
-$DC pull -q
+# ------------------------------------------------------------ 6. images
+log "6/9 pull pinned images and verify arm64"
+for i in 1 2 3; do $DC pull -q && break; [ "$i" = 3 ] && die "image pull failed"; sleep 15; done
 for img in $($DC config --images | sort -u); do
-  a="$(docker image inspect --format '{{.Architecture}}' "$img")"
-  [ "$a" = "arm64" ] || { log "ERROR: $img is $a, not arm64"; exit 1; }
-  log "  arm64 ok: $img"
+  a="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$img")"
+  [ "$a" = "linux/arm64" ] || die "$img is $a, expected linux/arm64"
+  log "  $a  $img"
 done
 
-# ---------------------------------------------------------------- 6. start stack
-log "Starting stack"
-$DC up -d --remove-orphans
-for i in $(seq 1 60); do
-  [ "$($DC ps -a --format '{{.Service}} {{.State}} {{.ExitCode}}' | awk '$1=="configurator"{print $2$3}')" = "exited0" ] && break
-  sleep 5
+# ------------------------------------------------------------ 7. start stack
+log "7/9 start stack (MariaDB + Redis healthy -> configurator -> ERPNext services)"
+# `up -d` itself blocks until db/redis are healthy and configurator exited 0
+# (depends_on conditions), then starts the ERPNext services.
+$DC up -d --remove-orphans || die "compose up failed. See: $DC logs db configurator"
+st="$($DC ps -a --format '{{.Service}} {{.State}} {{.ExitCode}}' | awk '$1=="configurator"{print $2" "$3}')"
+[ "$st" = "exited 0" ] || die "configurator did not complete (state: $st). See: $DC logs configurator db"
+for s in backend frontend websocket queue-short queue-long scheduler db redis-cache redis-queue proxy; do
+  for i in $(seq 1 24); do
+    [ "$($DC ps --format '{{.State}}' "$s")" = running ] && break
+    [ "$i" = 24 ] && die "service $s is not running after 2 min. See: $DC logs $s"
+    sleep 5
+  done
 done
 
-# ---------------------------------------------------------------- 7. site
-if $DC exec -T backend test -f "sites/$SITE_NAME/site_config.json"; then
-  log "Site exists; running migrate"
+# ------------------------------------------------------------ 8. site
+log "8/9 ERPNext site"
+MARK="sites/$SITE_NAME/.erpnext-install-complete"
+if $DC exec -T backend test -f "$MARK"; then
+  log "  site already installed; running migrate"
   $DC exec -T backend bench --site "$SITE_NAME" migrate
 else
-  log "Creating site $SITE_NAME + installing ERPNext (5-15 min on 2 OCPU)"
-  $DC exec -T \
-    -e DBPW="$(cat "$SECRETS/db_root_password")" \
-    -e ADMINPW="$(cat "$SECRETS/admin_password")" \
-    backend bash -c 'bench new-site "'"$SITE_NAME"'" \
+  FORCE=""
+  if $DC exec -T backend test -d "sites/$SITE_NAME"; then
+    log "  incomplete site from an interrupted run; recreating with --force"
+    FORCE="--force"
+  fi
+  log "  bench new-site + install erpnext (10-20 min on 2 OCPU)"
+  # Passwords go in on stdin, never on a command line or in the environment.
+  { cat "$SECRETS/db_root_password"; echo; cat "$SECRETS/admin_password"; echo; } | \
+    $DC exec -T backend bash -c 'read -r DBPW; read -r ADMINPW; exec bench new-site "$0" $1 \
       --mariadb-user-host-login-scope=% \
-      --db-root-password "$DBPW" \
-      --admin-password "$ADMINPW" \
-      --install-app erpnext \
-      --set-default'
+      --db-root-password "$DBPW" --admin-password "$ADMINPW" \
+      --install-app erpnext --set-default' "$SITE_NAME" "$FORCE"
+  $DC exec -T backend touch "$MARK"
 fi
 $DC exec -T backend bench --site "$SITE_NAME" enable-scheduler
+$DC exec -T backend bench --site "$SITE_NAME" set-maintenance-mode off
 $DC exec -T backend bench --site "$SITE_NAME" set-config host_name "https://$SITE_NAME"
 $DC restart queue-short queue-long scheduler websocket
 
-# ---------------------------------------------------------------- 8. backups + boot
-install -m 755 "$REPO_DIR/backup.sh" /usr/local/bin/erpnext-backup.sh
-install -m 755 "$REPO_DIR/healthcheck.sh" /usr/local/bin/erpnext-healthcheck.sh
-install -m 644 "$REPO_DIR"/systemd/erpnext-backup.{service,timer} /etc/systemd/system/
+# ------------------------------------------------------------ 9. backups + report
+log "9/9 backups, health report"
+install -m 755 "$SRC/backup.sh" /usr/local/bin/erpnext-backup.sh
+install -m 755 "$SRC/restore.sh" /usr/local/bin/erpnext-restore.sh
+install -m 755 "$SRC/healthcheck.sh" /usr/local/bin/erpnext-healthcheck.sh
+install -m 644 "$SRC"/systemd/erpnext-backup.{service,timer} /etc/systemd/system/
 systemctl daemon-reload && systemctl enable --now erpnext-backup.timer
-# Docker's restart: unless-stopped brings containers back after reboot;
-# docker.service is enabled above.
+[ -n "$(ls -A "$APP_DIR/backups" 2>/dev/null)" ] || /usr/local/bin/erpnext-backup.sh || log "WARN: first backup failed"
 
-# ---------------------------------------------------------------- 9. report
-sleep 20
-/usr/local/bin/erpnext-healthcheck.sh | tee "$STATUS"
-log "Done. Administrator password: sudo cat $SECRETS/admin_password"
+ok=0
+for i in $(seq 1 18); do   # up to 6 min for the Let's Encrypt certificate
+  if /usr/local/bin/erpnext-healthcheck.sh > "$APP_DIR/status.txt" 2>&1; then ok=1; break; fi
+  sleep 20
+done
+cat "$APP_DIR/status.txt"
+[ "$ok" = 1 ] || die "health check has failures (see /opt/erpnext/status.txt); re-run after fixing"
+
+touch "$APP_DIR/.installed"
+rm -f "$INPUT_ENV"   # DuckDNS token now lives only in $SECRETS/duckdns.env (0600)
+log "DONE. https://$SITE_NAME  user: Administrator  password: sudo cat $SECRETS/admin_password"

@@ -8,6 +8,8 @@
 #   * Redis 7.2 instead of upstream's 8.6 (v16-era)
 #   * restart: unless-stopped on every long-running service
 #   * MariaDB and Redis have no published ports; only Traefik binds 80/443
+#   * Traefik uses the file provider (no Docker socket mount)
+#   * MariaDB root password comes from a secret file, not an env var
 #
 # Image digests below are the linux/arm64 manifests (verified on Docker Hub,
 # 2026-11-26). install.sh re-checks every one before starting.
@@ -78,12 +80,6 @@ services:
       PROXY_READ_TIMEOUT: "120"
       CLIENT_MAX_BODY_SIZE: 50m
     depends_on: [backend, websocket]
-    labels:
-      - traefik.enable=true
-      - traefik.http.services.frontend.loadbalancer.server.port=8080
-      - traefik.http.routers.frontend.entrypoints=websecure
-      - traefik.http.routers.frontend.tls.certresolver=letsencrypt
-      - traefik.http.routers.frontend.rule=Host(`${SITE_NAME:?SITE_NAME not set}`)
 
   websocket:
     <<: [*erpnext_image, *depends_on_configurator, *bench_volumes]
@@ -115,8 +111,9 @@ services:
       - --innodb-buffer-pool-size=${DB_BUFFER_POOL:-1G}
       - --skip-name-resolve
     environment:
-      MARIADB_ROOT_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD not set}
+      MARIADB_ROOT_PASSWORD_FILE: /run/secrets/db_root_password
       MARIADB_AUTO_UPGRADE: "1"
+    secrets: [db_root_password]
     healthcheck:
       test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
       start_period: 20s
@@ -159,11 +156,16 @@ services:
     platform: linux/arm64
     pull_policy: missing
     restart: unless-stopped
-    networks: [erpnext]
+    depends_on: [frontend]
+    networks:
+      erpnext:
+        # Containers that call https://SITE_NAME (socket.io auth, webhooks to
+        # self) reach Traefik directly instead of hair-pinning via the public IP.
+        aliases: ["${SITE_NAME:?SITE_NAME not set}"]
     command:
-      - --providers.docker=true
-      - --providers.docker.exposedbydefault=false
-      - --providers.docker.network=erpnext
+      # File provider only: Traefik gets NO access to the Docker socket.
+      - --providers.file.filename=/etc/traefik/dynamic.yml
+      - --providers.file.watch=true
       - --entrypoints.web.address=:80
       - --entrypoints.web.http.redirections.entrypoint.to=websecure
       - --entrypoints.web.http.redirections.entrypoint.scheme=https
@@ -174,12 +176,17 @@ services:
       - --certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=web
       - --certificatesresolvers.letsencrypt.acme.email=${LETSENCRYPT_EMAIL:?LETSENCRYPT_EMAIL not set}
       - --certificatesresolvers.letsencrypt.acme.storage=/letsencrypt/acme.json
+      - --log.level=INFO
     ports:
       - "80:80"
       - "443:443"
     volumes:
       - cert-data:/letsencrypt
-      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./traefik/dynamic.yml:/etc/traefik/dynamic.yml:ro
+
+secrets:
+  db_root_password:
+    file: ./secrets/db_root_password
 
 networks:
   erpnext:
