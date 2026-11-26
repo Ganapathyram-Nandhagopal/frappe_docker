@@ -37,8 +37,8 @@ grep -q 'platform: linux/amd64' compose.yaml && { echo "FAIL amd64 platform pres
 echo "scripts"
 for f in install.sh backup.sh restore.sh healthcheck.sh duckdns-update.sh download-backups.sh; do bash -n "$f"; done
 pass "bash syntax (6 scripts)"
-python3 -c "import yaml;d=yaml.safe_load(open('cloud-init.yaml'));assert 'oracle-v1.0' in str(d['runcmd'])"
-pass "cloud-init parses, pinned to tag oracle-v1.0"
+python3 -c "import yaml;d=yaml.safe_load(open('cloud-init.yaml'));import re;assert re.search(r'[0-9a-f]{40}', str(d['runcmd']))"
+pass "cloud-init parses, pinned to a full commit SHA"
 ! grep -RInE '(password|token)[=:][[:space:]]*[A-Za-z0-9]{16,}' --exclude=validate.sh . >/dev/null
 pass "no literal secrets in repo"
 

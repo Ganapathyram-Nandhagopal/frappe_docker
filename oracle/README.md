@@ -1,7 +1,7 @@
 # ERPNext v15 on Oracle Cloud Always Free (ARM64)
 
 Target: **$0/month**. One Ampere A1 VM running the full frappe_docker stack on linux/arm64.
-Release tag: `oracle-v1.0` (cloud-init clones exactly this tag).
+Audited code commit: `35db93c312f6b3a60e12e6dd49976cbefc25d980` (cloud-init fetches exactly this commit).
 
 ## Architecture
 
@@ -152,7 +152,7 @@ runs `bench restore … --with-public-files … --with-private-files …`, resto
 |---|---|
 | `compose.yaml` | 11 services, linux/arm64, digest-pinned, restart policies, volumes, secret |
 | `install.sh` | idempotent installer (firewall, SSH hardening, Docker, secrets, DNS, images, site) |
-| `cloud-init.yaml` | 4 inputs; clones tag `oracle-v1.0`; starts `erpnext-install.service` |
+| `cloud-init.yaml` | 4 inputs; fetches the pinned commit; starts `erpnext-install.service` |
 | `traefik/dynamic.yml.template` | Traefik router → frontend (file provider, no Docker socket) |
 | `backup.sh` / `restore.sh` / `download-backups.sh` | backup with verification, restore, off-VM copy |
 | `healthcheck.sh` | full pass/fail report → `/opt/erpnext/status.txt` |

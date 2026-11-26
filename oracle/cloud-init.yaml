@@ -22,8 +22,8 @@ package_update: false
 packages: [git]
 
 runcmd:
-  # Pinned to an immutable release tag, not a moving branch.
-  - [bash, -c, "test -d /opt/erpnext-src || git clone --depth 1 --branch oracle-v1.0 https://github.com/Ganapathyram-Nandhagopal/frappe_docker /opt/erpnext-src"]
+  # Pinned to the audited commit (immutable), not a moving branch.
+  - [bash, -c, "test -d /opt/erpnext-src/.git || (git init -q /opt/erpnext-src && cd /opt/erpnext-src && git fetch -q --depth 1 https://github.com/Ganapathyram-Nandhagopal/frappe_docker 35db93c312f6b3a60e12e6dd49976cbefc25d980 && git checkout -q FETCH_HEAD)"]
   - [install, -m, "644", /opt/erpnext-src/oracle/systemd/erpnext-install.service, /etc/systemd/system/erpnext-install.service]
   - [systemctl, daemon-reload]
   - [systemctl, enable, erpnext-install.service]
