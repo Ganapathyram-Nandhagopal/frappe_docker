@@ -1,6 +1,6 @@
 # Render Blueprint: ERPNext v15
 #
-#   erpnext          web  (public, HTTPS)  nginx + gunicorn + socket.io + 2 workers + scheduler
+#   erpnext-demo     web  (public, HTTPS)  nginx + gunicorn + socket.io + 2 workers + scheduler
 #                                          disk: sites/ (site config + uploaded files)
 #   erpnext-mariadb  pserv (private)       MariaDB 10.6, disk: data dir
 #   erpnext-redis    pserv (private)       Redis 7.2 cache :6379 + queue :6380
@@ -10,7 +10,7 @@
 
 services:
   - type: web
-    name: erpnext
+    name: erpnext-demo                # -> https://erpnext-demo.onrender.com if the subdomain is free
     runtime: docker
     plan: 1c-2g                     # Standard: 1 CPU / 2 GB. ERPNext will not fit in 512 MB.
     region: singapore
@@ -21,7 +21,7 @@ services:
     disk:
       name: erpnext-sites
       mountPath: /home/frappe/frappe-bench/sites
-      sizeGB: 10
+      sizeGB: 5                     # test sizing; disks can grow later, never shrink
     envVars:
       - key: SITE_NAME
         value: erp.example.com      # internal site name; any hostname is routed to it
@@ -73,7 +73,7 @@ services:
     disk:
       name: erpnext-mariadb-data
       mountPath: /var/lib/mysql-data
-      sizeGB: 10
+      sizeGB: 5
     envVars:
       - key: MARIADB_ROOT_PASSWORD
         generateValue: true

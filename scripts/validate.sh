@@ -15,10 +15,10 @@ python3 - <<'EOF' && ok "parses; services, regions, disks, refs consistent" || b
 import yaml, sys
 d = yaml.safe_load(open("render.yaml"))
 svcs = {s["name"]: s for s in d["services"]}
-assert set(svcs) == {"erpnext", "erpnext-mariadb", "erpnext-redis"}, svcs.keys()
+assert set(svcs) == {"erpnext-demo", "erpnext-mariadb", "erpnext-redis"}, svcs.keys()
 assert len({s["region"] for s in svcs.values()}) == 1, "services in different regions"
 assert svcs["erpnext-mariadb"]["type"] == "pserv" and svcs["erpnext-redis"]["type"] == "pserv"
-assert "disk" in svcs["erpnext"] and "disk" in svcs["erpnext-mariadb"]
+assert "disk" in svcs["erpnext-demo"] and "disk" in svcs["erpnext-mariadb"]
 for s in svcs.values():
     for e in s.get("envVars", []):
         fs = e.get("fromService")
