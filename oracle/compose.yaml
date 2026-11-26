@@ -1,0 +1,198 @@
+# ERPNext v15 on Oracle Cloud Always Free (Ampere A1 = linux/arm64)
+#
+# Derived from the official frappe_docker compose.yaml + overrides
+# (mariadb, redis, https). Changes from upstream:
+#   * every service is platform: linux/arm64 (upstream hard-codes linux/amd64)
+#   * every image is pinned to tag AND its arm64 manifest digest
+#   * MariaDB 10.6 (Frappe v15 warns above 10.8; upstream main uses 11.8 for v16)
+#   * Redis 7.2 instead of upstream's 8.6 (v16-era)
+#   * restart: unless-stopped on every long-running service
+#   * MariaDB and Redis have no published ports; only Traefik binds 80/443
+#
+# Image digests below are the linux/arm64 manifests (verified on Docker Hub,
+# 2026-11-26). install.sh re-checks every one before starting.
+
+x-erpnext-image: &erpnext_image
+  image: frappe/erpnext:v15.127.0@sha256:ee79965cef99afe07d4dd7ed91f8e2d747b83525d4a7913de53bbef8832a7043
+  platform: linux/arm64
+  pull_policy: missing
+  restart: unless-stopped
+  networks: [erpnext]
+
+x-depends-on-configurator: &depends_on_configurator
+  depends_on:
+    configurator:
+      condition: service_completed_successfully
+
+x-bench-volumes: &bench_volumes
+  volumes:
+    - sites:/home/frappe/frappe-bench/sites
+    - logs:/home/frappe/frappe-bench/logs
+
+services:
+  # One-shot: writes common_site_config.json (DB + Redis endpoints)
+  configurator:
+    <<: [*erpnext_image, *bench_volumes]
+    restart: on-failure
+    entrypoint: ["bash", "-c"]
+    command:
+      - >
+        ls -1 apps > sites/apps.txt;
+        bench set-config -g db_host db;
+        bench set-config -gp db_port 3306;
+        bench set-config -g redis_cache "redis://redis-cache:6379";
+        bench set-config -g redis_queue "redis://redis-queue:6379";
+        bench set-config -g redis_socketio "redis://redis-queue:6379";
+        bench set-config -gp socketio_port 9000;
+    depends_on:
+      db:
+        condition: service_healthy
+      redis-cache:
+        condition: service_healthy
+      redis-queue:
+        condition: service_healthy
+
+  backend:
+    <<: [*erpnext_image, *depends_on_configurator, *bench_volumes]
+    environment:
+      GUNICORN_WORKERS: ${GUNICORN_WORKERS:-3}
+      GUNICORN_THREADS: ${GUNICORN_THREADS:-4}
+      GUNICORN_TIMEOUT: ${GUNICORN_TIMEOUT:-120}
+      # FORWARDED_ALLOW_IPS left at upstream default (127.0.0.1,::1); backend
+      # port 8000 is never published.
+
+  frontend:
+    <<: [*erpnext_image, *bench_volumes]
+    command: ["nginx-entrypoint.sh"]
+    stop_signal: SIGQUIT
+    stop_grace_period: 10s
+    environment:
+      BACKEND: backend:8000
+      SOCKETIO: websocket:9000
+      NGINX_LISTEN_PORT: "8080"
+      FRAPPE_SITE_NAME_HEADER: $$host
+      TRUST_UPSTREAM_FORWARDED_PROTO: "on"
+      UPSTREAM_REAL_IP_ADDRESS: ${DOCKER_SUBNET:-172.28.0.0/16}
+      UPSTREAM_REAL_IP_HEADER: X-Forwarded-For
+      UPSTREAM_REAL_IP_RECURSIVE: "on"
+      PROXY_READ_TIMEOUT: "120"
+      CLIENT_MAX_BODY_SIZE: 50m
+    depends_on: [backend, websocket]
+    labels:
+      - traefik.enable=true
+      - traefik.http.services.frontend.loadbalancer.server.port=8080
+      - traefik.http.routers.frontend.entrypoints=websecure
+      - traefik.http.routers.frontend.tls.certresolver=letsencrypt
+      - traefik.http.routers.frontend.rule=Host(`${SITE_NAME:?SITE_NAME not set}`)
+
+  websocket:
+    <<: [*erpnext_image, *depends_on_configurator, *bench_volumes]
+    command: ["node", "/home/frappe/frappe-bench/apps/frappe/socketio.js"]
+
+  queue-short:
+    <<: [*erpnext_image, *depends_on_configurator, *bench_volumes]
+    command: ["bench", "worker", "--queue", "short,default"]
+
+  queue-long:
+    <<: [*erpnext_image, *depends_on_configurator, *bench_volumes]
+    command: ["bench", "worker", "--queue", "long,default,short"]
+    stop_grace_period: 6m
+
+  scheduler:
+    <<: [*erpnext_image, *depends_on_configurator, *bench_volumes]
+    command: ["bench", "schedule"]
+
+  db:
+    image: mariadb:10.6.28@sha256:b65497131ccd25dbb1f7943e61285b3dc5296b3016359f5e033a902547ddd942
+    platform: linux/arm64
+    pull_policy: missing
+    restart: unless-stopped
+    networks: [erpnext]
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --skip-character-set-client-handshake
+      - --innodb-buffer-pool-size=${DB_BUFFER_POOL:-1G}
+      - --skip-name-resolve
+    environment:
+      MARIADB_ROOT_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD not set}
+      MARIADB_AUTO_UPGRADE: "1"
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      start_period: 20s
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - db-data:/var/lib/mysql
+
+  redis-cache:
+    image: redis:7.2.17-alpine@sha256:c4e9dd6da9d37486815525bd1454175070ae0fc397fbc6772378facd17cc7a6b
+    platform: linux/arm64
+    pull_policy: missing
+    restart: unless-stopped
+    networks: [erpnext]
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  redis-queue:
+    image: redis:7.2.17-alpine@sha256:c4e9dd6da9d37486815525bd1454175070ae0fc397fbc6772378facd17cc7a6b
+    platform: linux/arm64
+    pull_policy: missing
+    restart: unless-stopped
+    networks: [erpnext]
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - redis-queue-data:/data
+
+  proxy:
+    image: traefik:v3.8.0@sha256:080f52f1ac2e7f8803e456861c6435f37fb4291522bf1b8db7d65f99626775cf
+    platform: linux/arm64
+    pull_policy: missing
+    restart: unless-stopped
+    networks: [erpnext]
+    command:
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --providers.docker.network=erpnext
+      - --entrypoints.web.address=:80
+      - --entrypoints.web.http.redirections.entrypoint.to=websecure
+      - --entrypoints.web.http.redirections.entrypoint.scheme=https
+      - --entrypoints.web.http.underscoreHeadersStrategy=delete
+      - --entrypoints.websecure.address=:443
+      - --entrypoints.websecure.http.underscoreHeadersStrategy=delete
+      - --certificatesresolvers.letsencrypt.acme.httpchallenge=true
+      - --certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=web
+      - --certificatesresolvers.letsencrypt.acme.email=${LETSENCRYPT_EMAIL:?LETSENCRYPT_EMAIL not set}
+      - --certificatesresolvers.letsencrypt.acme.storage=/letsencrypt/acme.json
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - cert-data:/letsencrypt
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+
+networks:
+  erpnext:
+    name: erpnext
+    ipam:
+      config:
+        - subnet: ${DOCKER_SUBNET:-172.28.0.0/16}
+
+# Named volumes live under /var/lib/docker on the instance's boot volume,
+# which persists across stop/start and reboot.
+volumes:
+  sites:
+  logs:
+  db-data:
+  redis-queue-data:
+  cert-data:

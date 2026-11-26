@@ -1,0 +1,8 @@
+[Unit]
+Description=ERPNext daily backup (bench backup --with-files)
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/erpnext-backup.sh

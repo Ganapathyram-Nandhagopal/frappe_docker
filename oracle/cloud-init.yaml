@@ -1,0 +1,23 @@
+#cloud-config
+# Paste into OCI Console -> Create instance -> Show advanced options ->
+# Management -> "Paste cloud-init script". Fill in the four values first.
+#
+# Note: user-data is readable from inside the VM via the instance metadata
+# service. The DuckDNS token is low-value (it can only repoint your DuckDNS
+# name); DB and Administrator passwords are generated ON the VM, never here.
+
+write_files:
+  - path: /root/erpnext-install.env
+    permissions: "0600"
+    content: |
+      SITE_NAME=erpnext-demo.duckdns.org
+      LETSENCRYPT_EMAIL=you@example.com
+      DUCKDNS_SUBDOMAIN=erpnext-demo
+      DUCKDNS_TOKEN=REPLACE_WITH_YOUR_DUCKDNS_TOKEN
+
+package_update: true
+packages: [git]
+
+runcmd:
+  - [bash, -c, "git clone --depth 1 --branch oracle-always-free https://github.com/Ganapathyram-Nandhagopal/frappe_docker /opt/erpnext-src"]
+  - [bash, -c, "set -a; . /root/erpnext-install.env; set +a; bash /opt/erpnext-src/oracle/install.sh > /var/log/erpnext-install.log 2>&1"]
