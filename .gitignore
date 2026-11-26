@@ -1,0 +1,9 @@
+.env
+*.env
+!example.env
+sites/
+*.sql
+*.sql.gz
+*.tar
+*.tgz
+.DS_Store
